@@ -1,0 +1,75 @@
+--- a/osal/mpp_soc.c
++++ b/osal/mpp_soc.c
+@@ -1119,32 +1119,49 @@
+ 
+ static void read_soc_name(char *name, rk_s32 size)
+ {
+-    const char *path = "/proc/device-tree/compatible";
+-    char *ptr = NULL;
+-    rk_s32 fd = open(path, O_RDONLY);
+-
+-    if (fd < 0) {
+-        mpp_err("open %s error\n", path);
+-    } else {
+-        ssize_t soc_name_len = 0;
+-
+-        snprintf(name, size - 1, "unknown");
++    static const char *const paths[] = {
++        "/proc/device-tree/compatible",
++        "/run/rkmpp-device-tree/compatible",
++    };
++    size_t i;
++
++    for (i = 0; i < MPP_ARRAY_ELEMS(paths); i++) {
++        const char *path = paths[i];
++        char *ptr = NULL;
++        ssize_t soc_name_len;
++        rk_s32 fd = open(path, O_RDONLY | O_CLOEXEC);
++
++        if (fd < 0) {
++            mpp_err("open %s error\n", path);
++            continue;
++        }
++
+         soc_name_len = read(fd, name, size - 1);
+-        if (soc_name_len > 0) {
+-            name[soc_name_len] = '\0';
+-            /* replacing the termination character to space */
+-            for (ptr = name;; ptr = name) {
+-                ptr += strnlen(name, size);
+-                if (ptr >= name + soc_name_len - 1)
+-                    break;
+-                *ptr = ' ';
+-            }
+-
+-            sys_dbg_platform("chip name: %s\n", name);
++        close(fd);
++        if (soc_name_len < 0) {
++            mpp_err("read %s error\n", path);
++            continue;
+         }
+-
+-        close(fd);
++        if (!soc_name_len) {
++            /* A readable but empty primary must not enable the fallback. */
++            snprintf(name, size, "unknown");
++            return;
++        }
++
++        name[soc_name_len] = '\0';
++        /* replacing the termination character to space */
++        for (ptr = name;; ptr = name) {
++            ptr += strnlen(name, size);
++            if (ptr >= name + soc_name_len - 1)
++                break;
++            *ptr = ' ';
++        }
++
++        sys_dbg_platform("chip name from %s: %s\n", path, name);
++        return;
+     }
++
++    snprintf(name, size, "unknown");
+ }
+ 
+ static const MppSocInfo *check_soc_info(const char *soc_name)

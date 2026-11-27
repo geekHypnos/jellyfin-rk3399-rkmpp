@@ -1,0 +1,100 @@
+--- a/core/NormalRga.cpp
++++ b/core/NormalRga.cpp
+@@ -25,6 +25,7 @@
+ #elif LINUX
+ #include <sys/ioctl.h>
+ #include <pthread.h>
++#include <sys/utsname.h>
+ 
+ pthread_mutex_t mMutex = PTHREAD_MUTEX_INITIALIZER;
+ #endif
+@@ -64,10 +65,25 @@
+         ctx->driver_feature |= RGA_DRIVER_FEATURE_USER_CLOSE_FENCE;
+ }
+ 
++// Installed candidates opt in only for the audited board kernel build.
++static bool rga_use_verified_legacy() {
++#if defined(LINUX) && !defined(ANDROID)
++    const char *opt = getenv("RKMPP_RGA2_VERIFIED_LEGACY");
++    struct utsname kernel;
++    return opt && !strcmp(opt, "1") && !uname(&kernel) &&
++           !strcmp(kernel.machine, "aarch64") &&
++           !strcmp(kernel.release, "4.4.213-rk3399") &&
++           !strcmp(kernel.version, "#2 SMP Thu Jul 9 23:54:09 CST 2020");
++#else
++    return false;
++#endif
++}
++
+ int NormalRgaOpen(void **context) {
+     struct rgaContext *ctx = NULL;
+     int fd = -1;
+     int ret = 0;
++    bool verified_legacy = false;
+ 
+     if (!context) {
+         ret = -EINVAL;
+@@ -88,10 +104,14 @@
+             ALOGE("failed to open RGA:%s.",strerror(errno));
+             goto rgaOpenErr;
+         }
++        verified_legacy = rga_use_verified_legacy();
++        if (verified_legacy)
++            memset(ctx, 0, sizeof(*ctx));
+         ctx->rgaFd = fd;
+ 
+-        ret = ioctl(fd, RGA_IOC_GET_DRVIER_VERSION, &ctx->mDriverVersion);
+-        if (ret >= 0) {
++        if (!verified_legacy)
++            ret = ioctl(fd, RGA_IOC_GET_DRVIER_VERSION, &ctx->mDriverVersion);
++        if (!verified_legacy && ret >= 0) {
+             ret = ioctl(fd, RGA_IOC_GET_HW_VERSION, &ctx->mHwVersions);
+             if (ret < 0) {
+                 ALOGE("librga fail to get hw versions!\n");
+@@ -110,6 +130,13 @@
+             ctx->mHwVersions.size = 1;
+             /* Try to get the version of RGA2 */
+             ret = ioctl(fd, RGA2_GET_VERSION, ctx->mHwVersions.version[0].str);
++            if (verified_legacy &&
++                (ret || !memchr(ctx->mHwVersions.version[0].str, '\0',
++                                sizeof(ctx->mHwVersions.version[0].str)))) {
++                ALOGE("verified legacy RGA2 version query failed");
++                ret = ret < 0 ? ret : -EINVAL;
++                goto getVersionError;
++            }
+             if (ret < 0) {
+                 /* Try to get the version of RGA1 */
+                 ret = ioctl(fd, RGA_GET_VERSION, ctx->mHwVersions.version[0].str);
+@@ -119,15 +146,21 @@
+                 }
+             }
+ 
+-            sscanf((char *)ctx->mHwVersions.version[0].str, "%x.%x.%x",
++            int parsed = sscanf((char *)ctx->mHwVersions.version[0].str, "%x.%x.%x",
+                 &ctx->mHwVersions.version[0].major,
+                 &ctx->mHwVersions.version[0].minor,
+                 &ctx->mHwVersions.version[0].revision);
+ 
++            if (verified_legacy && (parsed < 2 || !ctx->mHwVersions.version[0].major)) {
++                ALOGE("invalid verified legacy RGA2 version");
++                ret = -EINVAL;
++                goto getVersionError;
++            }
+             ctx->mVersion = atof((char *)ctx->mHwVersions.version[0].str);
+ 
+             ctx->driver = RGA_DRIVER_IOC_RGA2;
+-            ALOGE("librga fail to get driver version! Compatibility mode will be enabled.\n");
++            if (!verified_legacy)
++                ALOGE("librga fail to get driver version! Compatibility mode will be enabled.\n");
+         }
+ 
+         rga_set_driver_feature(ctx);
+@@ -149,6 +182,8 @@
+     return ret;
+ 
+ getVersionError:
++    if (verified_legacy)
++        close(fd);
+ rgaOpenErr:
+     free(ctx);
+ mallocErr:

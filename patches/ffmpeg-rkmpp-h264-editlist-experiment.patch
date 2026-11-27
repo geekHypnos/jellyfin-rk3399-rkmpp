@@ -1,0 +1,193 @@
+--- a/libavcodec/rkmppdec.h
++++ b/libavcodec/rkmppdec.h
+@@ -34,6 +34,7 @@
+ #include "decode.h"
+ #include "hwconfig.h"
+ #include "internal.h"
++#include "rkmpp_editlist_pts.h"
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/avstring.h"
+@@ -67,6 +68,8 @@
+     int            afbc;
+     int            fast_parse;
+     int            buf_mode;
++    int            strict_editlist;
++    RKMPPEditPTS   edit_pts;
+ } RKMPPDecContext;
+ 
+ enum {
+@@ -101,6 +104,7 @@
+     { "buf_mode",   "Set the buffer mode for MPP decoder", OFFSET(buf_mode), AV_OPT_TYPE_INT, { .i64 = RKMPP_DEC_HALF_INTERNAL }, 0, 1, VD, "buf_mode" },
+         { "half",   "Half internal mode",                      0, AV_OPT_TYPE_CONST, { .i64 = RKMPP_DEC_HALF_INTERNAL }, 0, 0, VD, "buf_mode" },
+         { "ext",    "Pure external mode",                      0, AV_OPT_TYPE_CONST, { .i64 = RKMPP_DEC_PURE_EXTERNAL }, 0, 0, VD, "buf_mode" },
++    { "strict_editlist", "Experimental H.264 discard tracking by presentation timestamp", OFFSET(strict_editlist), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VD },
+     { NULL }
+ };
+ 
+--- a/libavcodec/rkmppdec.c
++++ b/libavcodec/rkmppdec.c
+@@ -146,6 +146,7 @@
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+ 
++    r->edit_pts.count = 0;
+     r->last_pts = AV_NOPTS_VALUE;
+     r->eof = 0;
+     r->draining = 0;
+@@ -190,6 +191,10 @@
+     opts_env = getenv("FFMPEG_RKMPP_DEC_OPT");
+     if (opts_env && av_set_options_string(r, opts_env, "=", " ") <= 0)
+         av_log(avctx, AV_LOG_WARNING, "Unable to set decoder options from env\n");
++
++    if (r->strict_editlist && (avctx->codec_id != AV_CODEC_ID_H264 ||
++                              avctx->skip_frame > AVDISCARD_DEFAULT))
++        return AVERROR(EINVAL);
+ 
+     switch (avctx->pix_fmt) {
+     case AV_PIX_FMT_YUV420P:
+@@ -775,6 +780,7 @@
+         return AVERROR_EXTERNAL;
+     }
+ 
++retry:
+     if (avctx->codec_id == AV_CODEC_ID_MJPEG)
+         ret = rkmpp_mjpeg_get_frame(avctx, &mpp_frame, timeout);
+     else
+@@ -801,13 +807,13 @@
+         /* EOS frame may contain valid data */
+         if (!mpp_frame_get_buffer(mpp_frame)) {
+             r->eof = 1;
+-            ret = AVERROR_EOF;
++            ret = r->strict_editlist && r->edit_pts.count ? AVERROR_INVALIDDATA : AVERROR_EOF;
+             goto exit;
+         }
+     }
+     if (mpp_frame_get_discard(mpp_frame)) {
+         av_log(avctx, AV_LOG_DEBUG, "Received a 'discard' frame\n");
+-        ret = AVERROR(EAGAIN);
++        ret = r->strict_editlist ? AVERROR_INVALIDDATA : AVERROR(EAGAIN);
+         goto exit;
+     }
+     if (ret = mpp_frame_get_errinfo(mpp_frame)) {
+@@ -821,7 +827,7 @@
+                    "YUV420(2*2:1*1:1*1) | YUV422(2*1:1*1:1*1) | YUV444(1*1:1*1:1*1)\n");
+         if (!ignore_err)
+             r->eof = 1; /* bail out from the loop */
+-        ret = AVERROR(EAGAIN);
++        ret = r->strict_editlist ? AVERROR_INVALIDDATA : AVERROR(EAGAIN);
+         goto exit;
+     }
+ 
+@@ -902,6 +908,19 @@
+         goto exit;
+     } else {
+ export:
++        if (r->strict_editlist) {
++            const int discard = ff_rkmpp_edit_pts_take(&r->edit_pts, mpp_frame_get_pts(mpp_frame));
++
++            if (discard < 0) {
++                av_log(avctx, AV_LOG_ERROR, "Unmatched RKMPP output picture timestamp\n");
++                ret = AVERROR_INVALIDDATA;
++                goto exit;
++            }
++            if (discard) {
++                mpp_frame_deinit(&mpp_frame);
++                goto retry;
++            }
++        }
+         av_log(avctx, AV_LOG_DEBUG, "Received a frame\n");
+         r->got_frame = 1;
+ 
+@@ -1065,6 +1084,14 @@
+         return 0;
+     }
+ 
++    if (r->strict_editlist &&
++        (pkt->pts == AV_NOPTS_VALUE ||
++         MPP_PTS_TO_PTS(mpp_pkt_pts, avctx->pkt_timebase) != pkt->pts ||
++         !ff_rkmpp_edit_pts_can_push(&r->edit_pts, mpp_pkt_pts))) {
++        av_log(avctx, AV_LOG_ERROR, "Untrackable RKMPP input picture timestamp\n");
++        return AVERROR_INVALIDDATA;
++    }
++
+     /* make up some pts if it's not available from pkt */
+     if (pkt->pts == AV_NOPTS_VALUE) {
+         int64_t pts_diff = 1;
+@@ -1136,6 +1163,9 @@
+             mpp_packet_deinit(&mpp_pkt);
+         return AVERROR(EAGAIN);
+     }
++    if (r->strict_editlist)
++        ff_rkmpp_edit_pts_push(&r->edit_pts, mpp_pkt_pts, !!(pkt->flags & AV_PKT_FLAG_DISCARD));
++
+     /* update the last pts */
+     r->last_pts = pkt->pts == AV_NOPTS_VALUE ? last_pts : pkt->pts;
+ 
+@@ -1203,7 +1233,7 @@
+ exit:
+     if (r->draining &&
+         ret == AVERROR(EAGAIN))
+-        ret = AVERROR_EOF;
++        ret = r->strict_editlist && r->edit_pts.count ? AVERROR_INVALIDDATA : AVERROR_EOF;
+     return ret;
+ }
+ 
+@@ -1220,6 +1250,7 @@
+         r->info_change = 0;
+         r->got_frame = 0;
+ 
++        r->edit_pts.count = 0;
+         av_packet_unref(&r->last_pkt);
+     } else
+         av_log(avctx, AV_LOG_ERROR, "Failed to reset MPP context: %d\n", ret);
+--- /dev/null
++++ b/libavcodec/rkmpp_editlist_pts.h
+@@ -0,0 +1,47 @@
++#ifndef AVCODEC_RKMPP_EDITLIST_PTS_H
++#define AVCODEC_RKMPP_EDITLIST_PTS_H
++
++#include <stdint.h>
++
++#define RKMPP_EDIT_PTS_CAP 128
++
++typedef struct RKMPPEditPTS {
++    struct { int64_t pts; int discard; } item[RKMPP_EDIT_PTS_CAP];
++    unsigned count;
++} RKMPPEditPTS;
++
++/* Key is in the MPP clock; reject collisions before packet submission. */
++static inline int ff_rkmpp_edit_pts_can_push(const RKMPPEditPTS *q, int64_t pts)
++{
++    unsigned i;
++    if (pts == INT64_MIN || q->count >= RKMPP_EDIT_PTS_CAP)
++        return 0;
++    for (i = 0; i < q->count; i++)
++        if (q->item[i].pts == pts)
++            return 0;
++    return 1;
++}
++
++/* The caller checks can_push first and commits only after MPP accepts. */
++static inline void ff_rkmpp_edit_pts_push(RKMPPEditPTS *q, int64_t pts, int discard)
++{
++    q->item[q->count].pts = pts;
++    q->item[q->count].discard = discard;
++    q->count++;
++}
++
++/* Lookup by display PTS, never by packet submission order. */
++static inline int ff_rkmpp_edit_pts_take(RKMPPEditPTS *q, int64_t pts)
++{
++    unsigned i;
++    for (i = 0; i < q->count; i++) {
++        if (q->item[i].pts == pts) {
++            int discard = q->item[i].discard;
++            q->item[i] = q->item[--q->count];
++            return discard;
++        }
++    }
++    return -1;
++}
++
++#endif

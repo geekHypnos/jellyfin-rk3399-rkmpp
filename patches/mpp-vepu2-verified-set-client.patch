@@ -1,0 +1,37 @@
+--- a/osal/driver/vcodec_service.c
++++ b/osal/driver/vcodec_service.c
+@@ -10,6 +10,7 @@
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <string.h>
++#include <stdlib.h>
+ #include <unistd.h>
+ 
+ #include "mpp_env.h"
+@@ -461,8 +462,15 @@
+ {
+     struct utsname kernel;
+ 
+-    return type == VPU_CLIENT_RKVDEC && name && !strcmp(name, "/dev/rkvdec") &&
+-           mpp_get_soc_type() == ROCKCHIP_SOC_RK3399 && !uname(&kernel) &&
++    const char *vepu2_opt = NULL;
++    int candidate = name && type == VPU_CLIENT_RKVDEC && !strcmp(name, "/dev/rkvdec");
++
++    if (name && type == VPU_CLIENT_VEPU2 && !strcmp(name, "/dev/vpu_service")) {
++        vepu2_opt = getenv("RKMPP_VEPU2_VERIFIED_LEGACY");
++        candidate = vepu2_opt && !strcmp(vepu2_opt, "1");
++    }
++
++    return candidate && mpp_get_soc_type() == ROCKCHIP_SOC_RK3399 && !uname(&kernel) &&
+            !strcmp(kernel.machine, "aarch64") &&
+            !strcmp(kernel.release, "4.4.213-rk3399") &&
+            !strcmp(kernel.version, "#2 SMP Thu Jul 9 23:54:09 CST 2020");
+@@ -552,7 +560,7 @@
+         /* Do not alter the cached ABI for any other device. */
+         ret = (RK_S32)ioctl(p->fd, VPU_IOC_SET_CLIENT_TYPE_U32, (RK_U32)client_type);
+         if (ret) {
+-            mpp_err("verified RKVDEC SET_CLIENT_TYPE_U32 failed: %d\n", ret);
++            mpp_err("verified legacy SET_CLIENT_TYPE_U32 failed for client %d: %d\n", type, ret);
+             close(p->fd);
+             p->fd = 0; /* vcodec_service_deinit uses zero as the closed sentinel. */
+             return MPP_NOK;

@@ -1,0 +1,116 @@
+diff --git a/libavfilter/rkrga_common.c b/libavfilter/rkrga_common.c
+index cf51025..89dea75 100644
+--- a/libavfilter/rkrga_common.c
++++ b/libavfilter/rkrga_common.c
+@@ -1071,15 +1071,25 @@ av_cold int ff_rkrga_init(AVFilterContext *avctx, RKRGAParam *param)
+     RKRGAContext *r = avctx->priv;
+     int i, ret;
+     int rga_core_mask = 0x7;
++#if FF_RKRGA_LEGACY_RGA2
++    /* Legacy RGA2: the driver does not support the RGA_VERSION querystring,
++     * so the hw version is assumed to be a plain RGA2. */
++    r->has_rga2  = 1;
++    r->has_rga2l = 0;
++    r->has_rga2e = 0;
++    r->has_rga2p = 0;
++    r->has_rga3  = 0;
++#else
+     const char *rga_ver = querystring(RGA_VERSION);
+ 
+-    r->got_frame = 0;
+-
+     r->has_rga2  = !!strstr(rga_ver, "RGA_2");
+     r->has_rga2l = !!strstr(rga_ver, "RGA_2_lite");
+     r->has_rga2e = !!strstr(rga_ver, "RGA_2_Enhance");
+     r->has_rga2p = !!strstr(rga_ver, "RGA_2_PRO");
+     r->has_rga3  = !!strstr(rga_ver, "RGA_3");
++#endif
++
++    r->got_frame = 0;
+ 
+     if (!(r->has_rga2 || r->has_rga3)) {
+         av_log(avctx, AV_LOG_ERROR, "No RGA2/RGA3 hw available\n");
+@@ -1265,6 +1275,13 @@ static int call_rkrga_blit(AVFilterContext *avctx,
+     PRINT_RGA_INFO(avctx, pat_info, "pat");
+ #undef PRINT_RGA_INFO
+ 
++#if FF_RKRGA_LEGACY_RGA2
++    /* Legacy RGA2 has no async support, and no output fence is delivered
++     * to userspace, so always use the synchronous blit interface. */
++    dst_info->sync_mode = RGA_BLIT_SYNC;
++    dst_info->out_fence_fd = -1;
++#endif
++
+     if ((ret = c_RkRgaBlit(src_info, dst_info, pat_info)) != 0) {
+         av_log(avctx, AV_LOG_ERROR, "RGA blit failed: %d\n", ret);
+         return AVERROR_EXTERNAL;
+@@ -1384,6 +1401,20 @@ int ff_rkrga_filter_frame(RKRGAContext *r,
+     if (ret < 0)
+         return ret;
+ 
++#if FF_RKRGA_LEGACY_RGA2
++    /* The blit above is already synchronous, so output the frame right away
++     * instead of queueing it for an (unavailable) async fence wait. */
++    filter_ret = r->filter_frame(outlink, dst_frame->frame);
++    if (filter_ret < 0) {
++        av_frame_free(&dst_frame->frame);
++        return filter_ret;
++    }
++    dst_frame->queued--;
++    r->got_frame = 1;
++    dst_frame->frame = NULL;
++
++    return 0;
++#else
+     dst_frame->queued++;
+     aframe = (RGAAsyncFrame){ src_frame, dst_frame, pat_frame };
+     set_rga_async_frame_lock_status(&aframe, 1);
+@@ -1409,4 +1440,5 @@ int ff_rkrga_filter_frame(RKRGAContext *r,
+     }
+ 
+     return 0;
++#endif
+ }
+diff --git a/libavfilter/rkrga_common.h b/libavfilter/rkrga_common.h
+index 9e88477..f548dc5 100644
+--- a/libavfilter/rkrga_common.h
++++ b/libavfilter/rkrga_common.h
+@@ -34,6 +34,20 @@
+ #include "libavutil/hwcontext.h"
+ #include "libavutil/hwcontext_rkmpp.h"
+ 
++/*
++ * Force the RGA filters to run in "legacy RGA2" mode.
++ *
++ * This is required for old vendor kernels/drivers (e.g. Linux 4.4 + rga
++ * v1 driver) where c_RkRgaBlit() has to go through the legacy
++ * RGA_BLIT_SYNC interface instead of the im2d async one, and where
++ * RGA_VERSION querystring() is not available.
++ *
++ * Build with: --extra-cflags="-DFF_RKRGA_LEGACY_RGA2=1"
++ */
++#ifndef FF_RKRGA_LEGACY_RGA2
++#define FF_RKRGA_LEGACY_RGA2 0
++#endif
++
+ #define RK_RGA_YUV_ALIGN                2
+ #define RK_RGA_AFBC_16x16_STRIDE_ALIGN  16
+ #define RK_RGA_RFBC_64x4_STRIDE_ALIGN_W 64
+diff --git a/libavfilter/vf_vpp_rkrga.c b/libavfilter/vf_vpp_rkrga.c
+index b382263..a8816a4 100644
+--- a/libavfilter/vf_vpp_rkrga.c
++++ b/libavfilter/vf_vpp_rkrga.c
+@@ -305,7 +305,13 @@ static av_cold void config_force_format(AVFilterContext *ctx,
+         return;
+ 
+     /* Auto fallback to 8-bit fmts on RGA2 */
++#if FF_RKRGA_LEGACY_RGA2
++    /* Legacy RGA2: skip the RGA_VERSION querystring, RGA2 has no 10-bit output */
++    has_rga3 = 0;
++    (void)rga_ver;
++#else
+     rga_ver = querystring(RGA_VERSION);
+     has_rga3 = !!strstr(rga_ver, "RGA_3");
++#endif
+     if (out_depth >= 10 && !has_rga3)
+         out_depth = 8;

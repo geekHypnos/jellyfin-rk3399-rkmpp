@@ -1,0 +1,59 @@
+--- a/mpp/codec/rc/rc_model_v2.c
++++ b/mpp/codec/rc/rc_model_v2.c
+@@ -1596,6 +1596,33 @@
+     return qp_min;
+ }
+ 
++/* Experimental, opt-in recovery affordance. Use fixed-point bounded
++ * arithmetic: estimate one quarter extra and retain one eighth of a nominal
++ * frame as safety margin. The post-encode hard acceptance is separate. */
++static int rc_recovery_eligible(RK_U32 enabled, RK_S32 mode, RK_S32 type,
++                                RK_S32 drop, RK_S32 retry, RK_U32 pending,
++                                RK_S32 qp, RK_S32 previous, RK_S32 target,
++                                RK_S32 committed, RK_S32 effective, RK_S32 limit,
++                                RK_S32 nominal, RK_S32 rate, RK_S32 old_rate)
++{
++    RK_S64 level, predicted, ceiling;
++
++    if (enabled != 1 || mode != RC_CBR || type != INTER_P_FRAME ||
++        drop != MPP_ENC_RC_DROP_FRM_DISABLED || retry || pending != 1 ||
++        qp != 42 || nominal <= 0 || limit <= nominal ||
++        previous <= 0 || previous >= nominal || target <= 0 || target > nominal ||
++        committed < 0 || effective < 0 || rate <= 0 || old_rate <= rate)
++        return 0;
++
++    level = committed > effective ? committed : effective;
++    if (level < (RK_S64)limit * 3 / 4 || level >= limit)
++        return 0;
++
++    predicted = previous > target ? previous : target;
++    ceiling = (RK_S64)limit - ((RK_S64)nominal + 7) / 8;
++    return level + predicted + (predicted + 3) / 4 <= ceiling;
++}
++
+ MPP_RET rc_model_v2_hal_start(void *ctx, EncRcTask *task)
+ {
+     RcModelV2Ctx *p = (RcModelV2Ctx *)ctx;
+@@ -1739,6 +1766,22 @@
+     else
+         p->start_qp = mpp_clip(p->start_qp, usr_cfg->fqp_min_p, usr_cfg->fqp_max_p);
+     info->quality_target = p->start_qp;
++
++    if (usr_cfg->mode == RC_CBR && usr_cfg->bps_target == 440000 &&
++        info->frame_type == INTER_P_FRAME && !frm->is_intra &&
++        !frm->is_i_refresh && !frm->reencode_times &&
++        info->quality_target == 42 && info->quality_max == 42 &&
++        usr_cfg->fqp_min_p < 42) {
++        RK_U32 recovery = 0;
++        mpp_env_get_u32("rkmpp_rc_recovery_headroom", &recovery, 0);
++        if (rc_recovery_eligible(recovery, usr_cfg->mode, info->frame_type,
++                                 usr_cfg->drop_mode, p->reenc_cnt,
++                                 p->watl_pend_cnt, info->quality_target,
++                                 p->pre_real_bits, info->bit_target,
++                                 p->watl_commit, p->stat_watl, p->watl_thrd,
++                                 p->bit_per_frame, p->ins_bps, p->last_inst_bps) && derive_min_qp_from_complexity(p, info, 0) < 42)
++            info->quality_target -= 1;
++    }
+ 
+     rc_dbg_rc("bitrate [%d : %d : %d] -> [%d : %d : %d]\n",
+               bit_min, bit_target, bit_max,

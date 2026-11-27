@@ -1,0 +1,47 @@
+--- a/osal/driver/vcodec_service.c
++++ b/osal/driver/vcodec_service.c
+@@ -6,6 +6,7 @@
+ #define MODULE_TAG "vcodec_service"
+ 
+ #include <sys/ioctl.h>
++#include <sys/utsname.h>
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <string.h>
+@@ -455,6 +456,18 @@
+     }
+ }
+ 
++/* Limit the known U32 ABI to the board kernel build verified against its image. */
++static int vcodec_use_verified_u32(MppClientType type, const char *name)
++{
++    struct utsname kernel;
++
++    return type == VPU_CLIENT_RKVDEC && name && !strcmp(name, "/dev/rkvdec") &&
++           mpp_get_soc_type() == ROCKCHIP_SOC_RK3399 && !uname(&kernel) &&
++           !strcmp(kernel.machine, "aarch64") &&
++           !strcmp(kernel.release, "4.4.213-rk3399") &&
++           !strcmp(kernel.version, "#2 SMP Thu Jul 9 23:54:09 CST 2020");
++}
++
+ MPP_RET vcodec_service_init(void *ctx, MppClientType type)
+ {
+     MppDevVcodecService *p = (MppDevVcodecService *)ctx;
+@@ -535,7 +548,16 @@
+         return ret;
+     }
+ 
+-    if (vcodec_ioctl_version < 0) {
++    if (vcodec_use_verified_u32(type, name)) {
++        /* Do not alter the cached ABI for any other device. */
++        ret = (RK_S32)ioctl(p->fd, VPU_IOC_SET_CLIENT_TYPE_U32, (RK_U32)client_type);
++        if (ret) {
++            mpp_err("verified RKVDEC SET_CLIENT_TYPE_U32 failed: %d\n", ret);
++            close(p->fd);
++            p->fd = 0; /* vcodec_service_deinit uses zero as the closed sentinel. */
++            return MPP_NOK;
++        }
++    } else if (vcodec_ioctl_version < 0) {
+         ret = (RK_S32)ioctl(p->fd, VPU_IOC_SET_CLIENT_TYPE, (unsigned long)client_type);
+         if (!ret) {
+             vcodec_ioctl_version = 0;

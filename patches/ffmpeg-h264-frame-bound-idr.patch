@@ -1,0 +1,25 @@
+--- a/libavcodec/rkmppenc.c
++++ b/libavcodec/rkmppenc.c
+@@ -921,9 +921,19 @@
+     if (frame && (ret = rkmpp_set_enc_cfg_prep(avctx, frame)) < 0)
+         goto exit;
+ 
+-    if ((avctx->codec_id == AV_CODEC_ID_H264 ||
+-         avctx->codec_id == AV_CODEC_ID_HEVC) &&
+-         frame && frame->pict_type == AV_PICTURE_TYPE_I) {
++    if (avctx->codec_id == AV_CODEC_ID_H264 &&
++        frame && frame->pict_type == AV_PICTURE_TYPE_I) {
++        /* The context-wide control can be consumed by an older queued frame.
++         * Tag this frame instead; EAGAIN retries reuse the same MppFrame. */
++        MppMeta meta = mpp_frame_get_meta(mpp_frame);
++
++        if (!meta || mpp_meta_set_s32(meta, KEY_INPUT_IDR_REQ, 1) != MPP_OK) {
++            av_log(avctx, AV_LOG_ERROR, "Failed to tag H.264 frame for IDR\n");
++            ret = AVERROR_EXTERNAL;
++            goto exit;
++        }
++    } else if (avctx->codec_id == AV_CODEC_ID_HEVC &&
++               frame && frame->pict_type == AV_PICTURE_TYPE_I) {
+         if ((ret = r->mapi->control(r->mctx, MPP_ENC_SET_IDR_FRAME, NULL)) != MPP_OK) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to set IDR frame: %d\n", ret);
+             ret = AVERROR_EXTERNAL;
