@@ -31,9 +31,23 @@ apply() {
     git -C "$dest" apply "$root/patches/$name.patch"
   done
 }
-fetch "$work/mpp" "$MPP_URL" "$MPP_COMMIT"
-fetch "$work/rga" "$RGA_URL" "$RGA_COMMIT"
-fetch "$work/ffmpeg" "$FFMPEG_URL" "$FFMPEG_COMMIT"
+unpack_pinned_archive() {
+  local name=$1 hash=$2 archive
+  archive="$work/$name.tar.gz"
+  cp -- "$SOURCE_ARCHIVE_DIR/$name.tar.gz" "$archive"
+  printf '%s  %s\n' "$hash" "$archive" | sha256sum -c -
+  mkdir -- "$work/$name"
+  tar --extract --gzip --file "$archive" --directory "$work/$name" --strip-components=1
+}
+if [[ -n ${SOURCE_ARCHIVE_DIR:-} ]]; then
+  unpack_pinned_archive mpp "$MPP_ARCHIVE_SHA256"
+  unpack_pinned_archive rga "$RGA_ARCHIVE_SHA256"
+  unpack_pinned_archive ffmpeg "$FFMPEG_ARCHIVE_SHA256"
+else
+  fetch "$work/mpp" "$MPP_URL" "$MPP_COMMIT"
+  fetch "$work/rga" "$RGA_URL" "$RGA_COMMIT"
+  fetch "$work/ffmpeg" "$FFMPEG_URL" "$FFMPEG_COMMIT"
+fi
 apply "$work/mpp" mpp-compatible-fallback mpp-legacy-set-client mpp-vepu2-verified-set-client mpp-rc-recovery-headroom
 apply "$work/rga" librga-verified-legacy-open
 apply "$work/ffmpeg" legacy-rga2-sync ffmpeg-h264-frame-bound-idr ffmpeg-rkmpp-h264-editlist-experiment
